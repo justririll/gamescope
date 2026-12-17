@@ -1,0 +1,62 @@
+#!/usr/bin/python3 -I
+"""Experimental 1080p MFNet v3 launcher for Steam and native games."""
+import os
+from pathlib import Path
+import socket
+import subprocess
+import sys
+import tempfile
+
+ROOT = Path('/usr/local/libexec/gamescope-npufg')
+SOCKET = '/run/gamescope-npufg.sock'
+
+
+def main(args):
+    print('EXPERIMENTAL Gamescope NPUFG | 1080p SDR | F8 toggles FG x2', file=sys.stderr, flush=True)
+    if not args or args == ['--help']:
+        print('Steam: gamescope-npufg %command%\nTerminal: gamescope-npufg [--cs2] [--] GAME [ARGS...]')
+        return 0
+    if args == ['--check']:
+        return int(not (Path(SOCKET).is_socket() and all(os.access(ROOT / f, os.X_OK)
+                   for f in ('gamescope', 'npufgd-zc', 'hud'))))
+    cs2 = args[0] == '--cs2' or os.environ.get('SteamAppId') == '730' or os.environ.get('SteamGameId') == '730'
+    if args[0] == '--cs2':
+        args = args[1:]
+    if args[:1] == ['--']:
+        args = args[1:]
+    if not args or not os.environ.get('WAYLAND_DISPLAY') or os.getuid() == 0:
+        sys.exit('Run as your desktop user with a game command in a Wayland session.')
+    env = os.environ.copy()
+    env.update(NPUFG_DISABLE='1', NPUFG='0', GAMESCOPE_FG_MFNET_ZERO_COPY='1')
+    env.pop('GAMESCOPE_FG_BLEND_DIAGNOSTIC', None)
+    cmd = [ROOT / 'gamescope', '--backend', 'wayland', '-w', '1920', '-h', '1080',
+           '-W', '1920', '-H', '1080', '-r', '120', '-f', '-F', 'linear', '--disable-color-management']
+    game = ['env', '-u', 'GAMESCOPE_FG_MFNET_ZERO_COPY']
+    if cs2:
+        cmd.append('--force-grab-cursor')
+        env['VK_DRIVER_FILES'] = env['VK_ICD_FILENAMES'] = '/usr/share/vulkan/icd.d/freedreno_icd.aarch64.json'
+        game += ['VK_ADD_IMPLICIT_LAYER_PATH=' + str(ROOT / 'low'), 'ZC_GAME_QUEUE=1']
+        if '-insecure' not in args:
+            args.append('-insecure')
+        args += ['-windowed', '-w', '1920', '-h', '1080', '+fps_max', '0', '+fps_max_ui', '0']
+    with socket.socket(socket.AF_UNIX) as control:
+        control.connect(SOCKET)
+        if control.makefile('rb').readline() != b'READY\n':
+            sys.exit('NPU unavailable. Check the system journal and allow 20 seconds after closing a game.')
+        with tempfile.TemporaryDirectory(prefix='npufg-', dir=os.environ['XDG_RUNTIME_DIR']) as tmp:
+            with open(Path(tmp) / 'game.log', 'ab') as log:
+                # Preserve the game working directory and arguments. Only the HUD uses tmp as cwd.
+                with subprocess.Popen(cmd + ['--'] + game + args, env=env, stderr=log) as process:
+                    hud = subprocess.Popen([ROOT / 'hud', str(process.pid)], cwd=tmp, stderr=None if env.get('NPUFG_STATS') == '1' else subprocess.DEVNULL)
+                    result = process.wait()
+                    hud.wait()
+                    if result:
+                        print('Gamescope failed with status', result, file=sys.stderr)
+                    return result
+
+
+if __name__ == '__main__':
+    try:
+        sys.exit(main(sys.argv[1:]))
+    except OSError as exc:
+        sys.exit('Gamescope NPUFG: ' + str(exc))

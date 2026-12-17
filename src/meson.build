@@ -73,6 +73,8 @@ shader_src = [
   'shaders/cs_nis_hdr_linear_fp16.comp',
   'shaders/cs_rgb_to_nv12.comp',
   'shaders/cs_sgsr.comp',
+  'Utils/fg_mfv3/mf_pack.comp',
+  'Utils/fg_mfv3/warp.comp',
 ]
 
 spirv_shaders = glsl_generator.process(shader_src)
@@ -104,6 +106,7 @@ src = [
   'Utils/TempFiles.cpp',
   'Utils/Version.cpp',
   'Utils/Process.cpp',
+  'Utils/FgNpuDirect.cpp',
   'Script/Script.cpp',
   'BufferMemo.cpp',
   'steamcompmgr.cpp',

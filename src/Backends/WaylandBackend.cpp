@@ -52,7 +52,20 @@ extern bool g_bColorSliderInUse;
 extern bool fadingOut;
 extern std::string g_reshade_effect;
 
+#include <unordered_map>
+#include <mutex>
 using namespace std::literals;
+static thread_local int zcKind;
+static std::mutex zcMutex;
+static std::unordered_map<void*,int> zcTags;
+static void zcReport(void *key,uint64_t time)
+{
+    std::lock_guard lock(zcMutex);
+    auto it=zcTags.find(key);
+    if(it==zcTags.end()) return;
+    fprintf(stderr,"zc feedback=%d ns=%lu\n",it->second,time);
+    zcTags.erase(it);
+}
 
 static LogScope xdg_log( "xdg_backend" );
 
@@ -114,6 +127,9 @@ static bool IsGamescopeToplevel( wl_surface *pSurface ) {
 #define LIBDECOR_USERDATA_TO_THIS(type, name) []<typename... Args> ( Args... args ) { type *pThing = (type *)std::get<sizeof...(Args)-1>(std::forward_as_tuple(args...)); CallWithAllButLast([&]<typename... Args2>(Args2... args2){ pThing->name(std::forward<Args2>(args2)...); }, std::forward<Args>(args)...); }
 
 extern gamescope::ConVar<bool> cv_hdr_enabled;
+
+extern bool request_mfv3_toggle();
+extern bool env_to_bool(const char *env);
 
 namespace gamescope
 {
@@ -1081,6 +1097,7 @@ namespace gamescope
 
     int CWaylandConnector::Present( const FrameInfo_t *pFrameInfo, bool bAsync )
     {
+        zcKind=::env_to_bool(getenv("GAMESCOPE_FG_MFNET_ZERO_COPY")) ? (pFrameInfo->bDotFgMfv3 ? 2 : 1) : 0;
         UpdateFullscreenState();
 
         bool bNeedsFullComposite = false;
@@ -1100,6 +1117,7 @@ namespace gamescope
                                                eLayer0Filter == GamescopeUpscaleFilter::PIXEL ) && !bLayer0ScreenSize;
 
             bNeedsFullComposite |= cv_composite_force;
+            bNeedsFullComposite |= pFrameInfo->bDotFgBlend && !pFrameInfo->bDotFgMfv3;
             bNeedsFullComposite |= pFrameInfo->useFSRLayer0;
             bNeedsFullComposite |= pFrameInfo->useNISLayer0;
             bNeedsFullComposite |= pFrameInfo->useSGSRLayer0;
@@ -1122,10 +1140,13 @@ namespace gamescope
                 bool bNeedsBacking = true;
                 if ( pFrameInfo->layers.count() >= 1 )
                 {
-                    if ( pFrameInfo->layers.get( 0 ).isScreenSize() &&
+                    const auto &base = pFrameInfo->layers.get( 0 );
+                    const bool covers = zcKind && base.tex && base.zpos==g_zposBase &&
+                        close_enough(base.tex->width() / base.scale.x, float(g_nOutputWidth)) &&
+                        close_enough(base.tex->height() / base.scale.y, float(g_nOutputHeight));
+                    if ( (covers || (base.isScreenSize() && !base.hasAlpha())) &&
                          close_enough( pFrameInfo->layers.get( 0 ).offset.x, 0.0f ) &&
-                         close_enough( pFrameInfo->layers.get( 0 ).offset.y, 0.0f ) &&
-                         !pFrameInfo->layers.get( 0 ).hasAlpha() )
+                         close_enough( pFrameInfo->layers.get( 0 ).offset.y, 0.0f ) )
                         bNeedsBacking = false;
                 }
 
@@ -1487,9 +1508,14 @@ namespace gamescope
         {
             assert( oState->pBuffer );
 
-            if ( m_pFrame )
+            // With a backing plane the game lives on a synchronised subsurface.
+            if ( zcKind ? (oState->bOpaque && oState->pBuffer != m_pBackend->GetBlackFb()->GetHostBuffer()) : bool(m_pFrame) )
             {
+                static int logged;
+                if(zcKind && logged++<6)
+                    fprintf(stderr,"zc surface parent=%d size=%dx%d kind=%d\n",int(bool(m_pFrame)),oState->nDstWidth,oState->nDstHeight,zcKind);
                 struct wp_presentation_feedback *pFeedback = wp_presentation_feedback( m_pBackend->GetPresentation(), m_pSurface );
+                if(zcKind) { std::lock_guard lock(zcMutex); zcTags[pFeedback]=zcKind; }
                 wp_presentation_feedback_add_listener( pFeedback, &s_PresentationFeedbackListener, this );
             }
 
@@ -1836,6 +1862,7 @@ namespace gamescope
             UpdateVRRRefreshRate();
         }
 
+        zcReport(pFeedback,ulTime);
         GetVBlankTimer().MarkVBlank( ulTime, true );
         wp_presentation_feedback_destroy( pFeedback );
 
@@ -1844,6 +1871,7 @@ namespace gamescope
     }
     void CWaylandPlane::Wayland_PresentationFeedback_Discarded( struct wp_presentation_feedback *pFeedback )
     {
+        zcReport(pFeedback,0);
         wp_presentation_feedback_destroy( pFeedback );
 
         // Nudge so that steamcompmgr releases commits.
@@ -2748,6 +2776,7 @@ namespace gamescope
 	void CWaylandBackend::Wayland_LockedPointer_Locked( zwp_locked_pointer_v1 *pLockedPointer )
 	{
 		m_bPointerLocked = true;
+        if (::env_to_bool(getenv("GAMESCOPE_FG_MFNET_ZERO_COPY"))) fprintf(stderr, "zc pointer locked\n");
 		UpdateCursor();
 	}
 	void CWaylandBackend::Wayland_LockedPointer_Unlocked( zwp_locked_pointer_v1 *pLockedPointer )
@@ -3004,6 +3033,11 @@ namespace gamescope
         if ( bPressed )
         {
             m_uScancodesHeld.insert( uKey );
+            if ( uKey == KEY_F8 && ::request_mfv3_toggle() )
+            {
+                m_uScancodesConsumed.insert( uKey );
+                return;
+            }
 
             if ( ( m_uKeyModifiers & m_uModMask[ GAMESCOPE_WAYLAND_MOD_META ] ) && IsHotkey( uKey ) )
             {
@@ -3017,7 +3051,7 @@ namespace gamescope
 
             if ( m_uScancodesConsumed.erase( uKey ) )
             {
-                RunHotkey( uKey );
+                if ( uKey != KEY_F8 ) RunHotkey( uKey );
                 return;
             }
         }
@@ -3385,6 +3419,8 @@ namespace gamescope
 
         wlserver_lock();
         wlserver_mousemotion( wl_fixed_to_double( fDxUnaccel ), wl_fixed_to_double( fDyUnaccel ), ++m_uFakeTimestamp );
+        static bool reported=false;
+        if (!reported && (fDxUnaccel || fDyUnaccel) && ::env_to_bool(getenv("GAMESCOPE_FG_MFNET_ZERO_COPY"))) { reported=true; fprintf(stderr,"zc relative motion forwarded\n"); }
         wlserver_unlock();
     }
 

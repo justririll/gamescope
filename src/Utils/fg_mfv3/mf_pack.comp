@@ -1,0 +1,55 @@
+#version 450
+// Box-filtered 480x270 (padded to 480x272 by replicating row 269) -> s2d 2x2
+// (240x136 x 12 channels, padded to 32) directly in Hexagon HMX int8 activation
+// layout: 136 rows x 4 blocks x 2048 B = 1,114,112 B.
+// One invocation per (y2 in 0..135, g in 0..3, v in 0..15).
+layout(local_size_x = 16, local_size_y = 4) in;
+layout(binding = 0) uniform sampler2D frame; // linear sampler on game or upscaled frame
+layout(binding = 1, std430) writeonly buffer MfIn { uint words[]; };
+
+vec3 sample_480x270(int px, int py)
+{
+   int cy = min(py, 269);
+   vec2 inv = vec2(1.0 / 480.0, 1.0 / 270.0);
+   // 4 bilinear taps inside the pixel footprint -> smooth box filter (covers 4x4..6x6 texels)
+   vec3 c0 = textureLod(frame, (vec2(px, cy) + vec2(0.25, 0.25)) * inv, 0.0).rgb;
+   vec3 c1 = textureLod(frame, (vec2(px, cy) + vec2(0.75, 0.25)) * inv, 0.0).rgb;
+   vec3 c2 = textureLod(frame, (vec2(px, cy) + vec2(0.25, 0.75)) * inv, 0.0).rgb;
+   vec3 c3 = textureLod(frame, (vec2(px, cy) + vec2(0.75, 0.75)) * inv, 0.0).rgb;
+   return 0.25 * (c0 + c1 + c2 + c3);
+}
+
+void main()
+{
+   int v = int(gl_GlobalInvocationID.x) & 15;
+   int g = int(gl_GlobalInvocationID.x) >> 4;
+   int y2 = int(gl_GlobalInvocationID.y);
+   if (g >= 4 || y2 >= 136)
+      return;
+
+   uint packed[12];
+   for (int c = 0; c < 12; c++)
+      packed[c] = 0u;
+
+   for (int j = 0; j < 4; j++) {
+      int x2 = 64 * g + v + 16 * j;
+      if (x2 >= 240)
+         continue;
+      for (int i = 0; i < 2; i++) {
+         for (int jj = 0; jj < 2; jj++) {
+            vec3 rgb = clamp(sample_480x270(2 * x2 + jj, 2 * y2 + i), 0.0, 1.0);
+            uvec3 u = uvec3(rgb * 255.0 + 0.5);
+            int k = 2 * i + jj;
+            packed[k]     |= u.r << (8 * j);
+            packed[4 + k] |= u.g << (8 * j);
+            packed[8 + k] |= u.b << (8 * j);
+         }
+      }
+   }
+
+   uint base = uint((y2 * 4 + g) * 512 + 32 * v);
+   for (int c = 0; c < 12; c++)
+      words[base + uint(c)] = packed[c];
+   for (int c = 12; c < 32; c++)
+      words[base + uint(c)] = 0u;
+}

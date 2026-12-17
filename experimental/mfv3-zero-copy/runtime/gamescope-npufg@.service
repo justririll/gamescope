@@ -1,0 +1,15 @@
+[Unit]
+Description=EXPERIMENTAL Gamescope MFNet v3 session
+After=gavno-render.service
+
+[Service]
+ExecStart=/usr/bin/python3 -I /usr/local/libexec/gamescope-npufg/session.py
+StandardInput=socket
+StandardOutput=journal
+StandardError=journal
+Restart=no
+SendSIGKILL=no
+TimeoutStopSec=infinity
+NoNewPrivileges=yes
+UMask=0077
+EnvironmentFile=/etc/gamescope-npufg.conf

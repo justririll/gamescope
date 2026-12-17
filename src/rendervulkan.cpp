@@ -452,12 +452,16 @@ bool CVulkanDevice::createDevice()
 	bool hasDrmProps = vulkan_has_drm_props();
 	bool supportsForeignQueue = false;
 	bool supportsHDRMetadata = false;
+	bool supportsPriority = false;
 	for (const auto& ext : m_supportedExts) {
 		if ( strcmp(ext.extensionName, VK_EXT_IMAGE_DRM_FORMAT_MODIFIER_EXTENSION_NAME) == 0 )
 			m_bSupportsModifiers = true;
 
 		if ( strcmp(ext.extensionName, VK_EXT_QUEUE_FAMILY_FOREIGN_EXTENSION_NAME) == 0 )
 			supportsForeignQueue = true;
+
+		if ( strcmp(ext.extensionName, VK_KHR_GLOBAL_PRIORITY_EXTENSION_NAME) == 0 )
+			supportsPriority = true;
 
 		if ( strcmp(ext.extensionName, VK_EXT_HDR_METADATA_EXTENSION_NAME) == 0 )
 			supportsHDRMetadata = true;
@@ -480,7 +484,9 @@ bool CVulkanDevice::createDevice()
 		};
 		vk.GetPhysicalDeviceProperties2( physDev(), &props2 );
 
-		if ( !GetBackend()->UsesVulkanSwapchain() && !drmProps.hasPrimary ) {
+		// Only a real seat backend needs KMS; headless can run with a
+		// render node alone in a sandbox without any display access.
+		if ( GetBackend()->IsSessionBased() && !GetBackend()->UsesVulkanSwapchain() && !drmProps.hasPrimary ) {
 			vk_log.errorf( "physical device has no primary node" );
 			return false;
 		}
@@ -540,26 +546,28 @@ bool CVulkanDevice::createDevice()
 		m_uUploadAlignment = std::max<uint32_t>( 16, deviceProperties.limits.minUniformBufferOffsetAlignment );
 	}
 
+	const bool frameGenPriority = supportsPriority && env_to_bool( getenv("GAMESCOPE_FG_MFNET_ZERO_COPY") );
+	const bool requestPriority = frameGenPriority || gamescope::Process::HasCapSysNice();
 	float queuePriorities = 1.0f;
 
 	VkDeviceQueueGlobalPriorityCreateInfoEXT queueCreateInfoEXT = {
 		.sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_GLOBAL_PRIORITY_CREATE_INFO_EXT,
 		.pNext = nullptr,
-		.globalPriority = VK_QUEUE_GLOBAL_PRIORITY_REALTIME_EXT
+		.globalPriority = frameGenPriority ? VK_QUEUE_GLOBAL_PRIORITY_HIGH_EXT : VK_QUEUE_GLOBAL_PRIORITY_REALTIME_EXT
 	};
 
 	VkDeviceQueueCreateInfo queueCreateInfos[2] = 
 	{
 		{
 			.sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO,
-			.pNext = gamescope::Process::HasCapSysNice() ? &queueCreateInfoEXT : nullptr,
+			.pNext = requestPriority ? &queueCreateInfoEXT : nullptr,
 			.queueFamilyIndex = m_queueFamily,
 			.queueCount = 1,
 			.pQueuePriorities = &queuePriorities
 		},
 		{
 			.sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO,
-			.pNext = gamescope::Process::HasCapSysNice() ? &queueCreateInfoEXT : nullptr,
+			.pNext = requestPriority ? &queueCreateInfoEXT : nullptr,
 			.queueFamilyIndex = m_generalQueueFamily,
 			.queueCount = 1,
 			.pQueuePriorities = &queuePriorities
@@ -587,6 +595,7 @@ bool CVulkanDevice::createDevice()
 	}
 
 	enabledExtensions.push_back( VK_KHR_EXTERNAL_MEMORY_FD_EXTENSION_NAME );
+	if ( frameGenPriority ) enabledExtensions.push_back( VK_KHR_GLOBAL_PRIORITY_EXTENSION_NAME );
 	enabledExtensions.push_back( VK_EXT_EXTERNAL_MEMORY_DMA_BUF_EXTENSION_NAME );
 
 	enabledExtensions.push_back( VK_KHR_EXTERNAL_SEMAPHORE_FD_EXTENSION_NAME );
@@ -686,14 +695,14 @@ bool CVulkanDevice::createDevice()
 	};
 
 	VkResult res = vk.CreateDevice(physDev(), &deviceCreateInfo, nullptr, &m_device);
-	if ( res == VK_ERROR_NOT_PERMITTED_KHR && gamescope::Process::HasCapSysNice() )
+	if ( res == VK_ERROR_NOT_PERMITTED_KHR && requestPriority )
 	{
 		fprintf(stderr, "vkCreateDevice failed with a high-priority queue (general + compute). Falling back to regular priority (general).\n");
 		queueCreateInfos[1].pNext = nullptr;
 		res = vk.CreateDevice(physDev(), &deviceCreateInfo, nullptr, &m_device);
 
 
-		if ( res == VK_ERROR_NOT_PERMITTED_KHR && gamescope::Process::HasCapSysNice() )
+		if ( res == VK_ERROR_NOT_PERMITTED_KHR && requestPriority )
 		{
 			fprintf(stderr, "vkCreateDevice failed with a high-priority queue (compute). Falling back to regular priority (all).\n");
 			queueCreateInfos[0].pNext = nullptr;
@@ -1411,6 +1420,18 @@ uint64_t CVulkanDevice::submit( std::unique_ptr<CVulkanCmdBuffer> cmdBuffer)
 	uint64_t nextSeqNo = submitInternal(cmdBuffer.get());
 	m_pendingCmdBufs.emplace(nextSeqNo, std::move(cmdBuffer));
 	return nextSeqNo;
+}
+
+VkResult CVulkanDevice::waitForTimelineEvent( uint64_t sequence, uint64_t timeoutNs )
+{
+	// Observer-thread wait: do not touch descriptor, command or upload rings.
+	const VkSemaphoreWaitInfo info = {
+		.sType = VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO,
+		.semaphoreCount = 1,
+		.pSemaphores = &m_scratchTimelineSemaphore,
+		.pValues = &sequence,
+	};
+	return vk.WaitSemaphores( device(), &info, timeoutNs );
 }
 
 uint64_t CVulkanDevice::completedSeqNo()

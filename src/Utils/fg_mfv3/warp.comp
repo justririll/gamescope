@@ -1,0 +1,234 @@
+#version 450
+// Generated frame at phase t (0 = previous, 1 = current game frame).
+//
+// mode 0 (no motion / scene cut): nearest real frame (repeat > blend).
+// mode 1 (legacy 60x34 symmetric motion V from prev to cur):
+//     a = prev(x - t V(x)),  b = cur(x + (1 - t) V(x)),  out = mix(a, b, t)
+// mode 2 (FG v2.1 240x135 bidirectional F0/F1 + M/S/Q, 12 B/cell):
+//     F0 = mid->prev, F1 = mid->cur (int16 in 1/32 px at 480x270)
+//     M  = visibility/occlusion weight, S = HUD/static mask, Q = confidence
+//     Includes edge-aware 4-corner + 3x3 foreground-motion dilation snap on
+//     high flow-gradient boundaries.
+// mode 3 (FG v2.1 low-latency extrapolation from cur, 12 B/cell):
+//     V = F1 - F0, out = cur(x - t * V(x)) with HUD protection.
+// mode 4 (FG v3 240x135 bidirectional F0/F1 + M/S/Q + dRGB residual, 16 B/cell):
+//     Same as mode 2 + learned dRGB residual synthesis (int8 * 1/512) for
+//     disoccluded regions & crisp edges, weighted by 4*t*(1-t)*(1-hud_s).
+// mode 5 (FG v3 low-latency extrapolation from cur, 16 B/cell).
+//
+// pc.first bit 0 (1): update still_age (first generated frame of pair).
+// pc.first bit 1 (2): live Split-Screen A/B compare (left = FG, right = blend).
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(binding = 0) uniform sampler2D prev_frame;
+layout(binding = 1) uniform sampler2D cur_frame;
+layout(binding = 2, rgba8) uniform writeonly image2D out_frame;
+layout(binding = 3, std430) readonly buffer Flow { uint flow_raw[]; };
+layout(binding = 4, r32ui) uniform uimage2D still_age;
+layout(push_constant) uniform Push { int mode; float phase; int first; } pc;
+
+const ivec2 FLOW_SIZE_V1 = ivec2(60, 34);
+const ivec2 FLOW_SIZE_V2 = ivec2(240, 135);
+const vec2 FLOW_FRAME = vec2(480.0, 270.0);
+const mediump float STILL_EPS = 3.0 / 255.0;  // "unchanged" between the two real frames
+const uint STILL_AGE = 3u;                    // frame pairs a HUD pixel stays unchanged
+const float MOVING_PX = 1.5;                  // motion (480x270 px) around: the scene moves
+const mediump float DIS0 = 0.06, DIS1 = 0.20; // legacy mode 1 disagreement threshold
+
+vec2 flow_v1(ivec2 q)
+{
+   q = clamp(q, ivec2(0), FLOW_SIZE_V1 - 1);
+   uint idx = uint(q.y * FLOW_SIZE_V1.x + q.x) * 2u;
+   return vec2(uintBitsToFloat(flow_raw[idx]), uintBitsToFloat(flow_raw[idx + 1u]));
+}
+
+void flow_v23(ivec2 q, bool is_v3, out vec2 f0, out vec2 f1, out mediump vec3 aux, out mediump vec3 drgb)
+{
+   q = clamp(q, ivec2(0), FLOW_SIZE_V2 - 1);
+   uint stride = is_v3 ? 4u : 3u;
+   uint idx = uint(q.y * FLOW_SIZE_V2.x + q.x) * stride;
+   uint w0 = flow_raw[idx];
+   uint w1 = flow_raw[idx + 1u];
+   uint w2 = flow_raw[idx + 2u];
+   f0 = vec2(float(bitfieldExtract(int(w0), 0, 16)),
+             float(bitfieldExtract(int(w0), 16, 16))) * (1.0 / 32.0);
+   f1 = vec2(float(bitfieldExtract(int(w1), 0, 16)),
+             float(bitfieldExtract(int(w1), 16, 16))) * (1.0 / 32.0);
+   aux = unpackUnorm4x8(w2).rgb; // x=M (vis), y=S (HUD), z=Q (conf)
+   if (is_v3) {
+      int w3 = int(flow_raw[idx + 3u]);
+      drgb = vec3(float(bitfieldExtract(w3, 0, 8)),
+                  float(bitfieldExtract(w3, 8, 8)),
+                  float(bitfieldExtract(w3, 16, 8))) * (1.0 / 512.0);
+   } else {
+      drgb = vec3(0.0);
+   }
+}
+
+mediump float max3(mediump vec3 v)
+{
+   return max(v.r, max(v.g, v.b));
+}
+
+void main()
+{
+   ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+   ivec2 size = imageSize(out_frame);
+   if (any(greaterThanEqual(p, size)))
+      return;
+   vec2 uv = (vec2(p) + 0.5) / vec2(size);
+   mediump vec4 c0 = texture(cur_frame, uv);
+   mediump vec4 p0 = texture(prev_frame, uv);
+   mediump float diff0 = max3(abs(c0.rgb - p0.rgb));
+   bool unchanged = diff0 < STILL_EPS;
+   uint age = imageLoad(still_age, p).r;
+   if ((pc.first & 1) != 0) {
+      age = unchanged ? min(age + 1u, 255u) : 0u;
+      imageStore(still_age, p, uvec4(age));
+   }
+
+   // Live Split-Screen A/B compare (NPUFG_SPLIT=1): left = FG, right = linear blend
+   if ((pc.first & 2) != 0) {
+      int mid_x = size.x >> 1;
+      if (p.x == mid_x || p.x == mid_x - 1) {
+         imageStore(out_frame, p, vec4(1.0, 0.82, 0.15, 1.0));
+         return;
+      }
+      if (p.x > mid_x) {
+         imageStore(out_frame, p, mix(p0, c0, pc.phase));
+         return;
+      }
+   }
+
+   if (pc.mode == 0) {
+      imageStore(out_frame, p, pc.phase < 0.5 ? p0 : c0);
+      return;
+   }
+
+   if (pc.mode == 1) {
+      vec2 g = uv * vec2(FLOW_SIZE_V1) - 0.5;
+      ivec2 g0 = ivec2(floor(g));
+      vec2 t = g - vec2(g0);
+      vec2 f = mix(mix(flow_v1(g0), flow_v1(g0 + ivec2(1, 0)), t.x),
+                   mix(flow_v1(g0 + ivec2(0, 1)), flow_v1(g0 + ivec2(1, 1)), t.x), t.y);
+      if (unchanged && age >= STILL_AGE && length(f) > MOVING_PX) {
+         imageStore(out_frame, p, c0);
+         return;
+      }
+      vec2 f_uv = f / FLOW_FRAME;
+      mediump vec4 a = texture(prev_frame, uv - pc.phase * f_uv);
+      mediump vec4 b = texture(cur_frame, uv + (1.0 - pc.phase) * f_uv);
+      mediump vec4 avg = mix(a, b, pc.phase);
+      mediump float dis = smoothstep(DIS0, DIS1, max3(abs(a.rgb - b.rgb)));
+      mediump vec4 pick = pc.phase < 0.5 ? a : b;
+      imageStore(out_frame, p, mix(avg, pick, dis));
+      return;
+   }
+
+   // FG v2.1 (mode 2=interp, 3=extrap) & FG v3 (mode 4=interp+dRGB, 5=extrap)
+   bool is_v3 = (pc.mode >= 4);
+   bool is_extrap = (pc.mode == 3 || pc.mode == 5);
+   vec2 g = uv * vec2(FLOW_SIZE_V2) - 0.5;
+   ivec2 g0 = ivec2(floor(g));
+   vec2 ft = g - vec2(g0);
+
+   vec2 f0_00, f1_00, f0_10, f1_10, f0_01, f1_01, f0_11, f1_11;
+   mediump vec3 ax_00, ax_10, ax_01, ax_11;
+   mediump vec3 dr_00, dr_10, dr_01, dr_11;
+   flow_v23(g0,               is_v3, f0_00, f1_00, ax_00, dr_00);
+   flow_v23(g0 + ivec2(1, 0), is_v3, f0_10, f1_10, ax_10, dr_10);
+   flow_v23(g0 + ivec2(0, 1), is_v3, f0_01, f1_01, ax_01, dr_01);
+   flow_v23(g0 + ivec2(1, 1), is_v3, f0_11, f1_11, ax_11, dr_11);
+
+   vec2 f0 = mix(mix(f0_00, f0_10, ft.x), mix(f0_01, f0_11, ft.x), ft.y);
+   vec2 f1 = mix(mix(f1_00, f1_10, ft.x), mix(f1_01, f1_11, ft.x), ft.y);
+   mediump vec3 aux = mix(mix(ax_00, ax_10, ft.x), mix(ax_01, ax_11, ft.x), ft.y);
+   mediump vec3 drgb = is_v3 ? mix(mix(dr_00, dr_10, ft.x), mix(dr_01, dr_11, ft.x), ft.y)
+                             : vec3(0.0);
+
+   // Two-tier HUD protection: network static mask S + full-res pixel test + still_age
+   mediump float hud_s = aux.y * (1.0 - smoothstep(0.012, 0.05, diff0));
+   if (hud_s > 0.96 || (unchanged && age >= STILL_AGE)) {
+      imageStore(out_frame, p, c0);
+      return;
+   }
+
+   if (is_extrap) {
+      // Low-latency forward extrapolation from cur (frame-level Q handles scene cuts)
+      vec2 v_uv = (f1 - f0) / FLOW_FRAME;
+      mediump vec4 ex = texture(cur_frame, uv - pc.phase * v_uv);
+      imageStore(out_frame, p, mix(ex, c0, hud_s));
+      return;
+   }
+
+   // Bidirectional interpolation at phase t with edge-aware 4-corner + 3x3 FG dilation snap
+   float s0 = 2.0 * pc.phase;
+   float s1 = 2.0 * (1.0 - pc.phase);
+   mediump vec4 a = texture(prev_frame, uv + s0 * (f0 / FLOW_FRAME));
+   mediump vec4 b = texture(cur_frame,  uv + s1 * (f1 / FLOW_FRAME));
+   mediump float err = max3(abs(a.rgb - b.rgb));
+
+   float spread = max(length(f0_10 - f0_00), length(f0_01 - f0_00)) +
+                  max(length(f1_10 - f1_00), length(f1_01 - f1_00));
+   if (spread > 1.5 && err > 0.05) {
+      // 1) Test the 4 bilinear grid corners
+      vec2 c_f0[4] = vec2[4](f0_00, f0_10, f0_01, f0_11);
+      vec2 c_f1[4] = vec2[4](f1_00, f1_10, f1_01, f1_11);
+      mediump vec3 c_ax[4] = vec3[4](ax_00, ax_10, ax_01, ax_11);
+      mediump float best_err = err;
+      for (int i = 0; i < 4; i++) {
+         mediump vec4 ca = texture(prev_frame, uv + s0 * (c_f0[i] / FLOW_FRAME));
+         mediump vec4 cb = texture(cur_frame,  uv + s1 * (c_f1[i] / FLOW_FRAME));
+         mediump float ce = max3(abs(ca.rgb - cb.rgb));
+         if (ce + 0.03 < best_err) {
+            best_err = ce;
+            a = ca;
+            b = cb;
+            aux = c_ax[i];
+         }
+      }
+      // 2) 3x3 foreground-motion dilation: find fastest-moving neighbor around nearest cell
+      if (best_err > 0.08) {
+         ivec2 gc = g0 + ivec2(round(ft));
+         vec2 fg_f0 = f0, fg_f1 = f1;
+         mediump vec3 fg_ax = aux;
+         float max_m2 = dot(f1 - f0, f1 - f0);
+         for (int dy = -1; dy <= 1; dy++) {
+            for (int dx = -1; dx <= 1; dx++) {
+               if (dx == 0 && dy == 0) continue;
+               vec2 nf0, nf1;
+               mediump vec3 nax, ndr;
+               flow_v23(gc + ivec2(dx, dy), is_v3, nf0, nf1, nax, ndr);
+               vec2 nv = nf1 - nf0;
+               float m2 = dot(nv, nv);
+               if (m2 > max_m2) {
+                  max_m2 = m2;
+                  fg_f0 = nf0;
+                  fg_f1 = nf1;
+                  fg_ax = nax;
+               }
+            }
+         }
+         mediump vec4 fa = texture(prev_frame, uv + s0 * (fg_f0 / FLOW_FRAME));
+         mediump vec4 fb = texture(cur_frame,  uv + s1 * (fg_f1 / FLOW_FRAME));
+         mediump float fe = max3(abs(fa.rgb - fb.rgb));
+         if (fe + 0.03 < best_err) {
+            a = fa;
+            b = fb;
+            aux = fg_ax;
+         }
+      }
+   }
+
+   // Trained bidirectional visibility/occlusion blend M (frame-level mean_q gates scene cuts)
+   mediump float wa = (1.0 - pc.phase) * aux.x;
+   mediump float wb = pc.phase * (1.0 - aux.x);
+   mediump vec4 gen = (wa * a + wb * b) / max(wa + wb, 1e-3);
+
+   // FG v3 learned residual synthesis (peaks at t=0.5, vanishes at endpoints & HUD)
+   if (is_v3) {
+      mediump float ph_w = 4.0 * pc.phase * (1.0 - pc.phase);
+      gen.rgb = clamp(gen.rgb + drgb * (ph_w * (1.0 - hud_s)), 0.0, 1.0);
+   }
+
+   imageStore(out_frame, p, mix(gen, c0, hud_s));
+}

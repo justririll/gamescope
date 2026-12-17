@@ -29,7 +29,10 @@
  *   says above. Not that I can really do anything about it
  */
 
+// The MFNet resource adapter calls ordinary Vulkan loader entry points.
+#include <vulkan/vulkan.h>
 #include "backend.h"
+#include "Utils/FgDeadline.hpp"
 #include "gamescope_shared.h"
 #include "xwayland_ctx.hpp"
 #include <X11/X.h>
@@ -95,6 +98,9 @@
 #include "Script/Script.h"
 #include "refresh_rate.h"
 #include "commit.h"
+#include "Utils/FgMfv3LiveZeroCopy.hpp"
+#include "mf_pack.h"
+#include "warp.h"
 #include "reshade_effect_manager.hpp"
 #include "BufferMemo.h"
 #include "vrclient_detect.h"
@@ -3098,8 +3104,202 @@ gamescope::ConVar<bool> cv_paint_external_overlay_plane{ "paint_external_overlay
 gamescope::ConVar<bool> cv_paint_cursor_plane{ "paint_cursor_plane", true };
 gamescope::ConVar<bool> cv_paint_mura_plane{ "paint_mura_plane", true };
 
+// Opt-in SDR fixed-cadence integration test: GPU blend, not NPU motion.
+struct DotFgBlendState
+{
+	const steamcompmgr_win_t *window = nullptr;
+	const gamescope::IBackendConnector *connector = nullptr;
+	gamescope::fg::Deadline deadline;
+	gamescope::Rc<commit_t> previous;
+	std::optional<FrameInfo_t::Layer_t> previousLayer;
+	uint64_t lastSource = 0, lastSourceSlot = 0, localSeq = 0;
+	uint64_t dueID = 0, waitID = 0, waitSlot = 0;
+	unsigned stable = 0;
+};
+
+static DotFgBlendState g_DotFgBlend;
+static std::unique_ptr<gamescope::fg::LiveMfv3ZeroCopy> g_DotFgMfv3;
+static uint64_t g_DotFgWindowEpoch;
+static gamescope::CTimerFunction g_ZcTimer{ []{ g_ZcTimer.DisarmTimer(); } };
+static bool dot_fg_mfv3_enabled()
+{
+	static const bool enabled = env_to_bool( getenv( "GAMESCOPE_FG_MFNET_ZERO_COPY" ) );
+	return enabled;
+}
+
+static std::atomic<unsigned> g_Mfv3Toggles{0};
+static bool g_Mfv3On = true;
+
+bool request_mfv3_toggle()
+{
+	if ( !dot_fg_mfv3_enabled() ) return false;
+	g_Mfv3Toggles.fetch_add(1);
+	nudge_steamcompmgr();
+	return true;
+}
+
+static gamescope::ConCommand cc_mfv3_toggle( "mfv3_toggle", "Toggle zero-copy FrameGen (F8)",
+[]( std::span<std::string_view> ){ request_mfv3_toggle(); } );
+
+static void dot_fg_mfv3_accept( steamcompmgr_win_t *window, const gamescope::Rc<commit_t> &commit )
+{
+	if ( !dot_fg_mfv3_enabled() )
+		return;
+	auto *focus=GetCurrentFocus();
+	auto *connector=GetBackend()->GetCurrentConnector();
+	if ( !focus || focus->focusWindow!=window || !connector ||
+	     connector->IsVRRActive() || g_nOutputRefresh < 118000 || g_nOutputRefresh > 122000 ||
+	     !commit || !commit->vulkanTex ||
+	     commit->vulkanTex->width()!=gamescope::fg::LiveMfv3ZeroCopy::Width ||
+	     commit->vulkanTex->height()!=gamescope::fg::LiveMfv3ZeroCopy::Height )
+		return;
+
+	if ( !g_DotFgMfv3 )
+	{
+		static bool tried=false;
+		if ( tried )
+			return;
+		tried=true;
+		// Gamescope enables FOREIGN only with its validated modifier path.
+		if (!g_device.supportsModifiers())
+		{
+			fprintf(stderr,"dot-fg MFNet ZC disabled: external memory ownership unavailable\n");
+			return;
+		}
+		g_DotFgMfv3=std::make_unique<gamescope::fg::LiveMfv3ZeroCopy>(
+		    std::span{mf_pack},std::span{warp},nudge_steamcompmgr);
+		fprintf(stderr,"dot-fg MFNet ZC session starting (separate authenticated socket; no fallback)\n");
+	}
+	if ( g_DotFgWindowEpoch!=window->seq )
+	{
+		g_DotFgMfv3->reset();
+		g_DotFgWindowEpoch=window->seq;
+	}
+	g_DotFgMfv3->accept(commit,std::chrono::steady_clock::now(),g_Mfv3On);
+}
+
+static bool dot_fg_blend_enabled()
+{
+	static const bool enabled = env_to_bool( getenv( "GAMESCOPE_FG_BLEND_DIAGNOSTIC" ) );
+	return enabled;
+}
+
+static bool dot_fg_try_blend( FrameInfo_t &frame, global_focus_t *focus,
+                              gamescope::IBackendConnector *connector, uint64_t slot,
+                              uint64_t target, bool async )
+{
+	using namespace gamescope::fg;
+	if ( !dot_fg_blend_enabled() && !dot_fg_mfv3_enabled() )
+		return false;
+
+	auto &state = g_DotFgBlend;
+	const auto &source = focus->HeldCommits[HELD_COMMIT_BASE];
+	const bool compatible = connector && slot && !async && !connector->IsVRRActive() &&
+	    g_nOutputRefresh >= 118000 && g_nOutputRefresh <= 122000 && focus->focusWindow && source &&
+	    focus->ulBasePlaneCommitID == source->commitID && frame.layers.count() > 0 &&
+	    frame.layers.get(0).zpos == g_zposBase && !frame.bFadingOut &&
+	    frame.outputEncodingEOTF == EOTF_Gamma22 &&
+	    !frame.useFSRLayer0 && !frame.useNISLayer0 && !frame.useSGSRLayer0 && !frame.blurLayer0 &&
+	    !g_bHDRItmEnable && !frame.layers.get(0).isYcbcr() && !frame.layers.get(0).hasAlpha();
+	if ( !compatible )
+	{
+		state = {};
+		if ( g_DotFgMfv3 ) g_DotFgMfv3->reset();
+		return false;
+	}
+	if ( state.window != focus->focusWindow || state.connector != connector )
+	{
+		state = {};
+		state.window = focus->focusWindow;
+		state.connector = connector;
+	}
+
+	const auto id = source->commitID;
+	const bool fresh = id != state.lastSource;
+	const bool due = state.dueID != 0;
+	const bool wasWaiting = state.waitID != 0;
+	const bool matchingWait = state.waitID==id && slot==state.waitSlot+1;
+	if ( !fresh && !due && !wasWaiting )
+		return false;
+
+	if ( fresh )
+	{
+		state.stable = state.lastSourceSlot && slot == state.lastSourceSlot + 2 ? std::min(state.stable + 1u, 3u) : 0u;
+		state.lastSource = id;
+		state.lastSourceSlot = slot;
+		++state.localSeq;
+	}
+
+	const auto &cur = frame.layers.get(0);
+	const auto &prior = state.previousLayer;
+	const uint64_t now = get_time_in_nanos();
+	const bool same_geometry = prior && cur.tex && prior->tex && cur.tex != prior->tex &&
+	    cur.tex->width() == prior->tex->width() && cur.tex->height() == prior->tex->height() &&
+	    cur.tex->drmFormat() == prior->tex->drmFormat() && cur.opacity == 1.0f && prior->opacity == 1.0f &&
+	    cur.colorspace == prior->colorspace && cur.scale.x == prior->scale.x && cur.scale.y == prior->scale.y &&
+	    cur.offset.x == prior->offset.x && cur.offset.y == prior->offset.y && cur.ctm == prior->ctm;
+	const bool can_insert = ((fresh && !wasWaiting) || matchingWait) && !due && state.stable >= 2 && state.previous &&
+	    state.localSeq > 1 && same_geometry && target > now && target - now > 1500000;
+	gamescope::Rc<CVulkanTexture> inferred;
+	if ( can_insert && g_DotFgMfv3 && g_DotFgWindowEpoch==focus->focusWindow->seq )
+		inferred=g_DotFgMfv3->take(state.previous->commitID,id,cur.tex,std::chrono::steady_clock::now());
+	const bool can_blend = can_insert && !dot_fg_mfv3_enabled() && frame.layers.count() < k_nMaxLayers;
+	if ( (can_blend || inferred) &&
+	    state.deadline.decide(slot, now, target - 1500000, std::nullopt,
+	        Generated{state.localSeq - 1, state.localSeq, now, slot}, state.localSeq) == Decision::Generated )
+	{
+		// The compositor's ordinary GPU pass samples both imported buffers.
+		// Hold the prior commit across Present to keep the wl_buffer locked;
+		// retain B through the next slot via the normal HeldCommits owner.
+		if ( inferred )
+		{
+			frame.layers.get(0).tex=std::move(inferred);
+			frame.bDotFgMfv3=true;
+		}
+		else
+		{
+			const auto previous = *prior;
+			frame.layers.push();
+			for ( int i = frame.layers.count() - 1; i > 0; --i )
+				frame.layers.get(i) = frame.layers.get(i - 1);
+			frame.layers.get(0) = previous;
+			auto &front = frame.layers.get(1);
+			front.opacity = 0.5f;
+			front.eAlphaBlendingMode = ALPHA_BLENDING_MODE_PREMULTIPLIED;
+		}
+		frame.bDotFgBlend = true;
+		frame.bRepeatFrame = false;
+		state.dueID = id;
+		state.waitID = 0;
+		return true;
+	}
+
+	// Explicit latency-for-smoothness trade only. At most one extra
+	// opportunity to use the same pair, never wait on GPU/NPU here.
+	static const bool lookahead = env_to_bool(getenv("GAMESCOPE_FG_MFNET_LOOKAHEAD"));
+	if ( lookahead && g_DotFgMfv3 && can_insert && fresh && !wasWaiting && prior &&
+	     g_DotFgMfv3->canLookahead(state.previous->commitID,id,std::chrono::steady_clock::now()) )
+	{
+		frame.layers.get(0)=*prior;
+		frame.bDotFgHold=true;
+		frame.bRepeatFrame=false; // keep current upper layers/cursor fresh
+		state.waitID=id;
+		state.waitSlot=slot;
+		return true;
+	}
+
+	// Any missed deadline, newer commit or unsupported pair uses stock
+	// original at this opportunity. No synthetic results are re-queued.
+	state.deadline.decide(slot, now, now, Original{state.localSeq, now, slot}, std::nullopt, state.localSeq);
+	state.previous = source;
+	state.previousLayer = cur;
+	state.dueID = 0;
+	state.waitID = 0;
+	return false;
+}
+
 static void
-paint_all( global_focus_t *pFocus, bool async, bool bRepeatFrame )
+paint_all( global_focus_t *pFocus, bool async, bool bRepeatFrame, uint64_t dotFgSlot = 0 )
 {
 	if ( !pFocus )
 		return;
@@ -3505,8 +3705,69 @@ paint_all( global_focus_t *pFocus, bool async, bool bRepeatFrame )
 		}
 	}
 
+	bool dotFgIntermediate = false;
+	gamescope::Rc<commit_t> zcSource;
+	if ( dot_fg_mfv3_enabled() )
+	{
+		auto *z=g_DotFgMfv3.get();
+		if ( g_Mfv3On && z && pFocus->focusWindow && pFocus->focusWindow->seq==g_DotFgWindowEpoch &&
+		     frameInfo.layers.count() && frameInfo.layers.get(0).zpos==g_zposBase &&
+		     frameInfo.layers.get(0).tex && frameInfo.layers.get(0).tex->width()==1920 &&
+		     frameInfo.layers.get(0).tex->height()==1080 && !frameInfo.bFadingOut &&
+		     frameInfo.outputEncodingEOTF==EOTF_Gamma22 && !frameInfo.layers.get(0).isYcbcr() )
+		{
+			auto now=get_time_in_nanos();
+			if ( z->due && now>=z->dueNs )
+				zcSource=std::move(z->due);
+			else if ( !z->due && z->ready.b )
+			{
+				auto pair=std::move(z->ready);
+				if ( pair.mid && pair.a==z->lastID )
+				{
+					frameInfo.layers.get(0).tex=std::move(pair.mid);
+					dotFgIntermediate=frameInfo.bDotFgMfv3=frameInfo.bDotFgBlend=true;
+					z->due=std::move(pair.b);
+					z->noteMidpoint();
+				}
+				else zcSource=std::move(pair.b);
+			}
+			else if ( z->active(std::chrono::steady_clock::now()) ) return;
+			if ( zcSource )
+			{
+				frameInfo.layers.get(0).tex=zcSource->vulkanTex;
+				z->lastID=zcSource->commitID;
+			}
+			else if ( !dotFgIntermediate ) z->lastID=pFocus->ulBasePlaneCommitID;
+			frameInfo.bRepeatFrame=false;
+			async=false;
+		}
+		else if (g_Mfv3On && z) z->reset();
+	}
+	else dotFgIntermediate = dot_fg_try_blend(
+		frameInfo, pFocus, pConnector, dotFgSlot, g_SteamCompMgrVBlankTime.schedule.ulTargetVBlank, async );
 	if ( pConnector && pConnector->Present( &frameInfo, async ) != 0 )
 	{
+		// Preserve the outstanding real even if the intermediate failed.
+		if ( !dotFgIntermediate && (dot_fg_blend_enabled() || dot_fg_mfv3_enabled()) )
+			g_DotFgBlend = {};
+		return;
+	}
+	if ( frameInfo.bDotFgMfv3 && g_DotFgMfv3 )
+	{
+		auto *z=g_DotFgMfv3.get();
+		z->dueNs=get_time_in_nanos()+z->halfNs;
+		g_ZcTimer.ArmTimer(z->dueNs);
+	}
+	if ( (dot_fg_blend_enabled() || dot_fg_mfv3_enabled()) && dotFgSlot && env_to_bool( getenv( "GAMESCOPE_FG_BLEND_TRACE" ) ) )
+		fprintf( stderr, "dot-fg slot=%lu kind=%s source=%lu target_ns=%lu after_submit_ns=%lu\n",
+		         dotFgSlot, frameInfo.bDotFgMfv3 ? "mfnet-v3-zero-copy" :
+		             frameInfo.bDotFgHold ? "hold-for-mfnet" : dotFgIntermediate ? "blend-diagnostic" : "original",
+		         pFocus->ulBasePlaneCommitID, g_SteamCompMgrVBlankTime.schedule.ulTargetVBlank, get_time_in_nanos() );
+	if ( dotFgIntermediate )
+	{
+		// Synthetic outputs are never attributed to a client commit nor
+		// picked up as screenshots. This is a blend diagnostic identifier.
+		gpuvis_trace_printf( "dot-fg intermediate slot=%lu mfnet=%u", dotFgSlot, unsigned(frameInfo.bDotFgMfv3) );
 		return;
 	}
 
@@ -7786,6 +8047,14 @@ error(Display *dpy, XErrorEvent *ev)
 static void
 steamcompmgr_exit(void)
 {
+	// Drop wl_buffer locks and Vulkan references on the compositor
+	// thread, while the Wayland server and Vulkan device still exist.
+	g_DotFgBlend = {};
+	if ( g_DotFgMfv3 )
+	{
+		g_DotFgMfv3->shutdown();
+		g_DotFgMfv3.reset();
+	}
 	g_ImageWaiter.Shutdown();
 
 	// Clean up any commits.
@@ -8003,6 +8272,7 @@ static gamescope::CommitQueue::SelectionResult handle_done_commit( steamcompmgr_
 	(*selected)->earliest_present_time = entry.earliestPresentTime;
 	(*selected)->earliest_latch_time = entry.earliestLatchTime;
 	(*selected)->latch_time = now;
+	dot_fg_mfv3_accept(w,*selected);
 	(*selected)->predicted_present_time = predicted_present_time( **selected );
 	if ( entry.route )
 	{
@@ -10156,6 +10426,7 @@ steamcompmgr_main(int argc, char **argv)
 
 	g_SteamCompMgrWaiter.AddWaitable( &GetVBlankTimer() );
 	g_SteamCompMgrWaiter.AddWaitable( &g_FPSLimitVRRTimer );
+	g_SteamCompMgrWaiter.AddWaitable( &g_ZcTimer );
 	GetVBlankTimer().ArmNextVBlank( true );
 	WatchMangoappConfig();
 
@@ -10226,6 +10497,15 @@ steamcompmgr_main(int argc, char **argv)
 		}
 
 		g_SteamCompMgrWaiter.PollEvents();
+		if ( g_Mfv3Toggles.exchange(0) & 1u )
+		{
+			// Retire any outstanding DMA transaction via the normal poll path.
+			g_Mfv3On = !g_Mfv3On;
+			g_ZcTimer.DisarmTimer();
+			if ( g_DotFgMfv3 ) g_DotFgMfv3->reset();
+			hasRepaint = true;
+			fprintf(stderr,"zc enabled=%d\n",int(g_Mfv3On));
+		}
 
 		bool vblank = false;
 		if ( std::optional<gamescope::VBlankTime> pendingVBlank = GetVBlankTimer().ProcessVBlank() )
@@ -10625,6 +10905,15 @@ steamcompmgr_main(int argc, char **argv)
 		}
 
 		steamcompmgr_check_xdg(vblank, vblank_idx);
+		if ( g_DotFgMfv3 )
+		{
+			const auto *focus=GetCurrentFocus();
+			if ( !focus || !focus->focusWindow || focus->focusWindow->seq!=g_DotFgWindowEpoch ||
+			     !GetBackend()->GetCurrentConnector() || GetBackend()->GetCurrentConnector()->IsVRRActive() ||
+			     g_nOutputRefresh < 118000 || g_nOutputRefresh > 122000 )
+				g_DotFgMfv3->reset();
+			g_DotFgMfv3->poll(std::chrono::steady_clock::now());
+		}
 
 		if ( s_oLowestFPSLimitScheduleVRR )
 		{
@@ -10853,7 +11142,7 @@ steamcompmgr_main(int argc, char **argv)
 				{
 					case FlipType::Normal:
 					{
-						bShouldPaint = vblank && ( hasRepaint || hasRepaintNonBasePlane || hasCursorRepaint || bForceSyncFlip );
+						bShouldPaint = vblank && ( hasRepaint || hasRepaintNonBasePlane || hasCursorRepaint || bForceSyncFlip || g_DotFgBlend.dueID || g_DotFgBlend.waitID );
 						break;
 					}
 
@@ -10925,9 +11214,13 @@ steamcompmgr_main(int argc, char **argv)
 				bShouldPaint = false;
 			}
 
+			if ( auto *z=g_DotFgMfv3.get(); g_Mfv3On && z && pPaintFocus && pPaintFocus->focusWindow &&
+			     pPaintFocus->focusWindow->seq==g_DotFgWindowEpoch && z->active(std::chrono::steady_clock::now()) )
+				bShouldPaint=z->due ? get_time_in_nanos()>=z->dueNs : bool(z->ready.b);
 			if ( bShouldPaint )
 			{
-				paint_all( pPaintFocus, eFlipType == FlipType::Async, bRepeatFrame );
+				const uint64_t fgSlot = eFlipType == FlipType::Normal && bIsVBlankFromTimer ? vblank_idx : 0;
+				paint_all( pPaintFocus, eFlipType == FlipType::Async, bRepeatFrame, fgSlot );
 
 				bPainted = true;
 			}

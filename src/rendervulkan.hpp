@@ -303,6 +303,9 @@ struct FrameInfo_t
 	bool allowVRR;
 	// Content identical to the previous present, eg. an adaptive sync idle hold.
 	bool bRepeatFrame;
+	bool bDotFgMfv3 = false;
+	bool bDotFgHold = false;
+	bool bDotFgBlend = false; // opt-in diagnostic requires the GPU pass
 	bool applyOutputColorMgmt; // drm only
 	EOTF outputEncodingEOTF;
 
@@ -864,6 +867,7 @@ public:
 	inline VkCommandPool generalCommandPool() {return m_generalCommandPool;}
 	inline uint32_t queueFamily() {return m_queueFamily;}
 	uint64_t completedSeqNo();
+	VkResult waitForTimelineEvent( uint64_t sequence, uint64_t timeoutNs );
 	inline uint32_t generalQueueFamily() {return m_generalQueueFamily;}
 	inline VkBuffer uploadBuffer() {return m_uploadBuffer;}
 	inline VkPipelineLayout pipelineLayout() {return m_pipelineLayout;}

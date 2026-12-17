@@ -1,0 +1,13 @@
+[Unit]
+Description=EXPERIMENTAL Gamescope MFNet v3 session socket
+
+[Socket]
+ListenStream=/run/gamescope-npufg.sock
+SocketUser=1000
+SocketMode=0600
+Accept=yes
+MaxConnections=1
+RemoveOnStop=yes
+
+[Install]
+WantedBy=sockets.target

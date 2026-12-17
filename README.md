@@ -1,3 +1,13 @@
+# EXPERIMENTAL — Gamescope NPU Frame Generation
+
+Snapdragon X Elite • OpenCDSP • MFNet v3 • 1080p SDR • Wayland
+
+This experimental fork adds zero-copy frame interpolation and an F8 toggle. It depends on custom firmware, a matching kernel driver and separate model weights. Tested with CS2 and a synthetic source. Compatibility with other games is unverified.
+
+[Usage, measurements and build notes](experimental/mfv3-zero-copy/README.md)
+
+---
+
 ## gamescope: the micro-compositor formerly known as steamcompmgr
 
 In an embedded session usecase, gamescope does the same thing as steamcompmgr, but with less extra copies and latency:
